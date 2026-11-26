@@ -4,6 +4,8 @@ import geopandas as gpd
 from shapely.geometry import box, shape
 from osgeo import gdal
 
+register_error = False
+
 if hasattr(sys, "_MEIPASS"):
     os.environ["WBT_PATH"] = "bundled"  # value doesnt matter, we just need to have it existing so we shut down wbt download
 
@@ -311,27 +313,35 @@ def plot_tile_diagnostics(
     proof that all centroids are contained inside the core box
     It is advised to read the dynamic_cut function before reading this one (down below).
     """
+    
+    fig = None
     try:
-        # WARNING: DO NOT REMOVE FIG. 
         fig, ax = plt.subplots(figsize=(12, 10), facecolor='white')
 
-        # 1. Generating unique colors for each ID
-        # Generates random colors for each ID to try to avoid visual problems with neighbor basins
-        max_id = int(basins_data.max())
-        np.random.seed(42)
-        color_array = np.random.rand(max_id + 1, 4)
-        color_array[0] = [0, 0, 0, 0]  # Defines background color (ID 0 = noData)
-        custom_cmap = ListedColormap(color_array)
+        # 1. Downsample for display (max ~2000 px on the longest side)
+        rows, cols = basins_data.shape
+        step = max(1, int(np.ceil(max(rows, cols) / 2000)))
+        small = basins_data[::step, ::step]
 
-        # 2. Plots basins raster with custom colors
-        im = ax.imshow(
-            basins_data,
-            cmap=custom_cmap,
-            interpolation='nearest',  # Avoids blurring
+        # 2. Fixed 256-colour palette; IDs are folded into it with modulo
+        rng = np.random.default_rng(42)
+        palette = rng.random((256, 4))
+        palette[:, 3] = 1.0
+        palette[0] = [0, 0, 0, 0]  # 0 = background
+        cmap = ListedColormap(palette)
+
+        idx = np.zeros(small.shape, dtype=np.uint8)
+        valid = small > 0  # also drops negative nodata values
+        idx[valid] = (small[valid].astype(np.int64) % 255 + 1).astype(np.uint8)
+
+        ax.imshow(
+            idx,
+            cmap=cmap, vmin=0, vmax=255,
+            interpolation='nearest',
             extent=[
                 transform[2],
-                transform[2] + transform[0] * basins_data.shape[1],
-                transform[5] + transform[4] * basins_data.shape[0],
+                transform[2] + transform[0] * cols,
+                transform[5] + transform[4] * rows,
                 transform[5],
             ],
         )
@@ -339,86 +349,47 @@ def plot_tile_diagnostics(
         b_minx, b_miny, b_maxx, b_maxy = buf_deg_bounds
         c_minx, c_miny, c_maxx, c_maxy = core_bounds_5800
 
-        # Draws Core Box limits
-        core_rect = patches.Rectangle(
-            (c_minx, c_miny),
-            c_maxx - c_minx,
-            c_maxy - c_miny,
-            linewidth=2.5,
-            edgecolor='red',
-            facecolor='none',
-            linestyle='--',
-            label='Core Tile',
-        )
-        ax.add_patch(core_rect)
+        ax.add_patch(patches.Rectangle(
+            (c_minx, c_miny), c_maxx - c_minx, c_maxy - c_miny,
+            linewidth=2.5, edgecolor='red', facecolor='none',
+            linestyle='--', label='Core Tile'))
+        ax.add_patch(patches.Rectangle(
+            (b_minx, b_miny), b_maxx - b_minx, b_maxy - b_miny,
+            linewidth=2, edgecolor='blue', facecolor='none',
+            label='Buffer Tile (Final)'))
 
-        # Draws Core Box + Buffer tile
-        buf_rect = patches.Rectangle(
-            (b_minx, b_miny),
-            b_maxx - b_minx,
-            b_maxy - b_miny,
-            linewidth=2,
-            edgecolor='blue',
-            facecolor='none',
-            label='Buffer Tile (Final)',
-        )
-        ax.add_patch(buf_rect)
+        # 3. Centroids: vectorised, two plot calls total
+        centers_arr = np.asarray(centers, dtype=float)
+        if centers_arr.size:
+            xs, ys = transform * (centers_arr[:, 1], centers_arr[:, 0])
+            xs, ys = np.asarray(xs), np.asarray(ys)
 
-        # Plots centroids
-        first_core = True
-        for basin_id, (row_center, col_center) in zip(unique_ids, centers):
-            x_coord, y_coord = transform * (col_center, row_center)
+            is_core = np.isin(unique_ids, np.fromiter(owned_by_core_ids, dtype=unique_ids.dtype))
 
-            if basin_id in owned_by_core_ids:
-                label_text = 'Centroid Core' if first_core else ''
-                ax.plot(
-                    x_coord,
-                    y_coord,
-                    marker='o',  # <-- Alterado para o ponto preto aparecer!
-                    color='black',
-                    markersize=5,  
-                    markeredgecolor='white',
-                    markeredgewidth=0.5,
-                    label=label_text,
-                )
-                first_core = False
+            ax.plot(xs[~is_core], ys[~is_core], linestyle='none', marker='o',
+                    color='dimgray', markersize=2, alpha=0.4)
+            ax.plot(xs[is_core], ys[is_core], linestyle='none', marker='o',
+                    color='black', markersize=5, markeredgecolor='white',
+                    markeredgewidth=0.5, label='Centroid Core')
 
-            else:
-                ax.plot(
-                    x_coord,
-                    y_coord,
-                    marker='o',  # <-- Alterado para o ponto cinza aparecer!
-                    color='dimgray',
-                    markersize=2,
-                    alpha=0.4,
-                )
-
-        # Ajust zoom
         ax.set_xlim(b_minx, b_maxx)
         ax.set_ylim(b_miny, b_maxy)
-
-        # Graphic aesthetics
         ax.set_facecolor('#f4f4f4')
         ax.grid(True, linestyle=':', alpha=0.5, color='gray')
-        plt.title(
-            f'Basins check - Tile: {tile_id}',
-            fontsize=14,
-            fontweight='bold',
-        )
-        plt.xlabel('Easting (Meters - EPSG:5880)', fontsize=11)
-        plt.ylabel('Northing (Meters - EPSG:5880)', fontsize=11)
-        plt.legend(loc='upper right', frameon=True, facecolor='white', shadow=True)
+        ax.set_title(f'Basins check - Tile: {tile_id}', fontsize=14, fontweight='bold')
+        ax.set_xlabel('Easting (Meters - EPSG:5880)', fontsize=11)
+        ax.set_ylabel('Northing (Meters - EPSG:5880)', fontsize=11)
+        ax.legend(loc='upper right', frameon=True, facecolor='white', shadow=True)
 
-        plt.tight_layout()
-        img_path = os.path.join(out_dir, f'diagnostic_{tile_id}.png')
-        plt.savefig(img_path, dpi=300)
-        plt.close()
-        log_print(
-            f'    -> Image stored as: diagnostic_{tile_id}.png'
-        )
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, f'diagnostic_{tile_id}.png'), dpi=300)
+        log_print(f'    -> Image stored as: diagnostic_{tile_id}.png')
 
     except Exception as e:
-        raise RuntimeError(f"Erro while ploting image diagnostics: {e}")
+        raise RuntimeError(f"Error while plotting image diagnostics: {e}")
+    finally:
+        if fig is not None:
+            plt.close(fig)  # always free the figure, even on error
 
 def dynamic_cut(path_vrt, out_dir, core_bounds_5880, tile_id, path_cn_input):
     """
@@ -657,6 +628,12 @@ def dynamic_cut(path_vrt, out_dir, core_bounds_5880, tile_id, path_cn_input):
                         log_print(f"    -> Regenerated CSV table as: flows_table_{tile_id}.csv")
                     
                 sucess = True
+                full_path = os.path.join(OUT_DIR, f"flows_table_{tile_id}.csv")
+                if os.path.exists(full_path):
+                    pass
+                else:
+                    os.remove(os.path.join(OUT_DIR, f"core_basins_{tile_id}.gpkg"))
+                    log_print(f"    -> Deleted geopackage from {tile_id}: no CSV data")
 
         except Exception as e:
             raise RuntimeError(f"Critical Failure on {tile_id}: {e}")
@@ -679,7 +656,7 @@ if __name__ == "__main__":
     log_print("Hello! Welcome to FLOWS command tool")
     time.sleep(0.5)
 
-    USE_DEMO = str(input("Run the built-in demo? [Y/n]")).strip().lower() in ("", "y", "yes")
+    USE_DEMO = str(input("Run the built-in demo? [Y/n] ")).strip().lower() in ("", "y", "yes")
 
     if USE_DEMO:
         log_noprint("[NOTE] Going to run the DEMO version. No DEM or rasters were provided by the user")
@@ -740,51 +717,53 @@ if __name__ == "__main__":
             log_print(f"[ERROR]: {e}")
             time.sleep(0.5)
             log_print(f"    -> Aborting all subsequent tiles")
+            register_error = True
             break
 
-    with logged_status("Uniting CSV files", spinner="dots"):
-        csv_files = [
-            os.path.join(OUT_DIR, f) for f in os.listdir(OUT_DIR) if f.startswith("flows_table_tile") and f.endswith(".csv")
-        ]
-
-        if csv_files:
-            df_list = [pd.read_csv(f) for f in csv_files]
-            final_df = pd.concat(df_list, ignore_index=True)
-
-            final_csv_path = os.path.join(OUT_DIR, 'FLOWS_all_basins.csv')
-            final_df.to_csv(final_csv_path, index=False)
-
-            log_print(f"[SUCCESS] Final table stored on {final_csv_path}")
-            log_print(f"    -> Total of lines: {len(final_df)}")
-
-            # Limpando paradinhas aqui
-            for stuff in csv_files:
-                os.remove(stuff)
-
-        else:
-            log_print("[WARNING] No csv data found")
-
-    with logged_status("Generating main GeoPackage and cleaning auxiliaries"):
-            gpkg_files = [
-                os.path.join(OUT_DIR, f)
-                for f in os.listdir(OUT_DIR)
-                if f.startswith("core_basins_tile_") and f.endswith(".gpkg")
+    if register_error == False:    
+        with logged_status("Uniting CSV files", spinner="dots"):
+            csv_files = [
+                os.path.join(OUT_DIR, f) for f in os.listdir(OUT_DIR) if f.startswith("flows_table_tile") and f.endswith(".csv")
             ]
 
-            if gpkg_files:
-                gdf_list = [gpd.read_file(f) for f in gpkg_files]
+            if csv_files:
+                df_list = [pd.read_csv(f) for f in csv_files]
+                final_df = pd.concat(df_list, ignore_index=True)
 
-                merge_gdf = gpd.GeoDataFrame(pd.concat(gdf_list, ignore_index=True), crs=gdf_list[0].crs)
+                final_csv_path = os.path.join(OUT_DIR, 'FLOWS_all_basins.csv')
+                final_df.to_csv(final_csv_path, index=False)
 
-                final_gpkg_path = os.path.join(OUT_DIR, 'FLOWS_basins_map.gpkg')
-                merge_gdf.to_file(final_gpkg_path, driver="GPKG")
-                log_print(f"    -> Merged map saved as FLOWS_basins_map.gpkg")
+                log_print(f"[SUCCESS] Final table stored on {final_csv_path}")
+                log_print(f"    -> Total of lines: {len(final_df)}")
 
-                # cleaning up temp files
-                for f in gpkg_files:
-                    os.remove(f)
+                # Limpando paradinhas aqui
+                for stuff in csv_files:
+                    os.remove(stuff)
 
-                log_print(f"    -> Temporary files removed sucessfully")
+            else:
+                log_print("[WARNING] No csv data found")
+
+        with logged_status("Generating main GeoPackage and cleaning auxiliaries"):
+                gpkg_files = [
+                    os.path.join(OUT_DIR, f)
+                    for f in os.listdir(OUT_DIR)
+                    if f.startswith("core_basins_tile_") and f.endswith(".gpkg")
+                ]
+
+                if gpkg_files:
+                    gdf_list = [gpd.read_file(f) for f in gpkg_files]
+
+                    merge_gdf = gpd.GeoDataFrame(pd.concat(gdf_list, ignore_index=True), crs=gdf_list[0].crs)
+
+                    final_gpkg_path = os.path.join(OUT_DIR, 'FLOWS_basins_map.gpkg')
+                    merge_gdf.to_file(final_gpkg_path, driver="GPKG")
+                    log_print(f"    -> Merged map saved as FLOWS_basins_map.gpkg")
+
+                    # cleaning up temp files
+                    for f in gpkg_files:
+                        os.remove(f)
+
+                    log_print(f"    -> Temporary files removed sucessfully")
             
     end_time = time.time()
     elapsed_time = end_time - start_time
